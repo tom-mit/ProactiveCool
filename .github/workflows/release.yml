@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: xcode-27
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Validate install scripts
+        run: |
+          bash -n scripts/install-daemon.sh scripts/uninstall-daemon.sh
+
+      - name: Build Release app and daemon
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          xcodebuild build \
+            -project ProactiveCool.xcodeproj \
+            -scheme ProactiveCool \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="${VERSION}" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            DEPLOYMENT_POSTPROCESSING=YES \
+            STRIP_INSTALLED_PRODUCT=YES \
+            COPY_PHASE_STRIP=YES
+
+          xcodebuild build \
+            -project ProactiveCool.xcodeproj \
+            -scheme ProactiveCoolDaemon \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            DEPLOYMENT_POSTPROCESSING=YES \
+            STRIP_INSTALLED_PRODUCT=YES \
+            COPY_PHASE_STRIP=YES
+
+      - name: Verify signatures and daemon CLI
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release/ProactiveCool.app"
+          DAEMON_PATH="build/DerivedData/Build/Products/Release/ProactiveCoolDaemon"
+
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+          APP_SIGN_INFO="$(codesign -dv --verbose=4 "${APP_PATH}" 2>&1)"
+          printf '%s\n' "${APP_SIGN_INFO}"
+
+          printf '%s\n' "${APP_SIGN_INFO}" | grep -Fxq 'Identifier=local.ProactiveCool'
+          printf '%s\n' "${APP_SIGN_INFO}" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\([^)]*runtime[^)]*\)'
+          APP_CDHASH="$(printf '%s\n' "${APP_SIGN_INFO}" | sed -n 's/^CDHash=//p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+          [[ "${APP_CDHASH}" =~ ^[0-9a-f]{40}$ ]]
+
+          codesign --verify --strict --verbose=2 "${DAEMON_PATH}"
+          if "${DAEMON_PATH}" --owner-uid 501 >/dev/null 2>&1; then
+            echo "Error: ProactiveCoolDaemon accepted missing client auth flags" >&2
+            exit 1
+          fi
+
+      - name: Package release archive and checksum
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release/ProactiveCool.app"
+          DAEMON_PATH="build/DerivedData/Build/Products/Release/ProactiveCoolDaemon"
+          RELEASE_DIR="dist/ProactiveCool-${GITHUB_REF_NAME}-arm64"
+          ARCHIVE_NAME="ProactiveCool-${GITHUB_REF_NAME}-arm64.zip"
+
+          mkdir -p "${RELEASE_DIR}"
+          ditto "${APP_PATH}" "${RELEASE_DIR}/ProactiveCool.app"
+          ditto "${DAEMON_PATH}" "${RELEASE_DIR}/ProactiveCoolDaemon"
+          cp scripts/install-daemon.sh scripts/uninstall-daemon.sh "${RELEASE_DIR}/"
+          chmod +x "${RELEASE_DIR}/install-daemon.sh" "${RELEASE_DIR}/uninstall-daemon.sh"
+
+          ditto -c -k --sequesterRsrc --keepParent "${RELEASE_DIR}" "dist/${ARCHIVE_NAME}"
+          (
+            cd dist
+            shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+            shasum -a 256 -c "${ARCHIVE_NAME}.sha256"
+          )
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARCHIVE_NAME="ProactiveCool-${GITHUB_REF_NAME}-arm64.zip"
+          cat <<'EOF' > dist/release-notes.md
+          > **Note on macOS Gatekeeper:** These binaries were built cleanly by GitHub Actions and are **ad-hoc signed** (not notarized with a paid Apple Developer ID).
+          >
+          > ### Installation (no Xcode required)
+          > 1. Download and extract the zip archive.
+          > 2. Move `ProactiveCool.app` to `/Applications` and remove the quarantine attribute once:
+          >    ```sh
+          >    xattr -dr com.apple.quarantine /Applications/ProactiveCool.app
+          >    ```
+          >    Alternatively, open **System Settings → Privacy & Security** and click **Open Anyway**.
+          > 3. From inside the extracted folder, install the prebuilt root daemon (pins the app's cryptographic CDHash):
+          >    ```sh
+          >    ./install-daemon.sh
+          >    ```
+          > 4. Launch `/Applications/ProactiveCool.app`.
+          >
+          > **Updating:** Because ad-hoc builds produce a new `CDHash` on every release, re-run `./install-daemon.sh` after replacing `/Applications/ProactiveCool.app` so the daemon authorizes the new app binary.
+
+          EOF
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/${ARCHIVE_NAME}" \
+            "dist/${ARCHIVE_NAME}.sha256" \
+            --draft \
+            --title "ProactiveCool ${GITHUB_REF_NAME}" \
+            --notes-file dist/release-notes.md \
+            --generate-notes
